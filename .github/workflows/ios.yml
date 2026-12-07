@@ -1,0 +1,58 @@
+name: iPhone build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, ios-build]
+    paths:
+      - '.github/workflows/ios.yml'
+      - 'ios/**'
+      - 'src/**'
+      - 'public/**'
+      - 'index.html'
+      - 'package*.json'
+      - 'capacitor.config.json'
+      - 'vite.config.js'
+
+permissions:
+  contents: read
+
+jobs:
+  iphone:
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: npx cap sync ios
+      - name: Build for iPhone
+        run: |
+          xcodebuild -version
+          xcodebuild \
+            -project ios/App/App.xcodeproj \
+            -scheme App \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath ios/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+      - name: Package unsigned iPhone app
+        run: |
+          app="ios/DerivedData/Build/Products/Release-iphoneos/App.app"
+          test -f "$app/public/index.html"
+          plutil -lint "$app/Info.plist" "$app/PrivacyInfo.xcprivacy"
+          test "$(/usr/libexec/PlistBuddy -c 'Print DTPlatformName' "$app/Info.plist")" = iphoneos
+          version="$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Info.plist")"
+          mkdir -p "$RUNNER_TEMP/iphone/Payload" artifacts
+          ditto "$app" "$RUNNER_TEMP/iphone/Payload/App.app"
+          ditto -c -k --norsrc --keepParent "$RUNNER_TEMP/iphone/Payload" "artifacts/talent-tree-$version-ios-unsigned.ipa"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: talent-tree-ios-unsigned
+          path: artifacts/*.ipa
+          if-no-files-found: error

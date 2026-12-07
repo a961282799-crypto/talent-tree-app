@@ -81,7 +81,7 @@ npm test         # 跑测试
 
 ## 打包 iOS
 
-iOS 必须在 Mac 上用 Xcode 打包：
+iPhone 版的最低系统版本是 iOS 15。需要 Xcode 26 或更新版本构建。
 
 ```bash
 npm install
@@ -89,6 +89,8 @@ npm run ios      # 构建、同步到 iOS 工程、打开 Xcode
 ```
 
 Xcode 里选择你的开发者团队（Signing & Capabilities），连上 iPhone 运行；上架用 **Product → Archive** 上传到 App Store Connect。
+
+也可以用 GitHub Actions 的 **iPhone build** 构建。在运行结果的 **Artifacts** 中下载 `talent-tree-ios-unsigned`，解压得到 iPhone 真机用的 `.ipa`。这个包需要签名后才能安装。分发给测试用户时，在 Xcode 选择签名团队并上传到 App Store Connect，再通过 TestFlight 邀请测试。
 
 ## 上架前清单
 
