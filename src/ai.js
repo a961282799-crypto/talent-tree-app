@@ -3,10 +3,12 @@
  * streaming and tool calls, and the per-turn loop that runs the talent-tree
  * tools locally until the model gives its answer.
  */
-import { TOOLS, executeTool, systemPrompt } from './tutor.js'
+import { TOOLS, systemPrompt } from './tutor.js'
 import { getState, replaceGoalEverywhere, setKnowledge, setLive, updateChat } from './storage.js'
 import { fill, t } from './i18n.js'
-import { activeAI } from './providers.js'
+import { activeAI, checkedEndpoint, destination } from './providers.js'
+import { taskIds, taskKnowledge, runTaskTool, taskHistory } from './task.js'
+import { startRequest, finishRequest } from './requests.js'
 
 /** How many earlier messages go to the model with each request. */
 const HISTORY = 40
@@ -73,7 +75,7 @@ export function createAccumulator() {
   }
 }
 
-const endpoint = baseUrl => `${baseUrl.trim().replace(/\/+$/, '')}/chat/completions`
+const endpoint = baseUrl => checkedEndpoint(baseUrl) + '/chat/completions'
 
 // With CapacitorHttp on, window.fetch goes through native code (no CORS, but the
 // body arrives in one piece). The WebView's own fetch streams but needs CORS, so
@@ -90,6 +92,7 @@ async function post(url, init) {
       webFetchWorks = false
     }
   }
+  if (init.signal?.aborted) throw new DOMException('Cancelled', 'AbortError')
   return fetch(url, init)
 }
 
@@ -100,10 +103,12 @@ async function post(url, init) {
 export async function complete({ settings, messages, tools, signal, onText }) {
   if (!settings.apiKey) throw new AiError(t('error.noKey'), 'no-key')
   if (!settings.baseUrl || !settings.model) throw new AiError(t('error.noModel'), 'no-key')
+  try { checkedEndpoint(settings.baseUrl) }
+  catch { throw new AiError(t('error.badUrl'), 'no-key') }
   let response
   try {
     response = await post(endpoint(settings.baseUrl), {
-      method: 'POST',
+      method: 'POST', redirect: 'error', credentials: 'omit',
       headers: { 'content-type': 'application/json', authorization: `Bearer ${settings.apiKey.trim()}`, accept: 'text/event-stream' },
       // No temperature: several newer models only accept their default.
       body: JSON.stringify({ model: settings.model, messages, tools, stream: true }),
@@ -114,12 +119,12 @@ export async function complete({ settings, messages, tools, signal, onText }) {
     throw new AiError(t('error.network'), 'network')
   }
   if (!response.ok) {
-    let detail = ''
-    try {
-      const body = await response.text()
-      detail = JSON.parse(body)?.error?.message ?? body
-    } catch {}
-    throw new AiError(fill(t('error.http'), { status: response.status, detail: String(detail).slice(0, 200) }), response.status === 401 ? 'no-key' : 'http')
+    // Do not persist raw response bodies: some providers echo keys and payloads.
+    const status = response.status
+    const kind = status === 402 && settings.provider === 'deepseek' ? 'balance'
+      : ({ 401: 'auth', 403: 'access', 404: 'model', 429: 'rate' })[status]
+      ?? (status >= 500 ? 'busy' : 'request')
+    throw new AiError(fill(t('error.http'), { status, detail: t('error.' + kind) }), status === 401 ? 'no-key' : 'http')
   }
   const acc = createAccumulator()
   const parser = createSSEParser(chunk => { acc.add(chunk); onText?.(acc.message.content) })
@@ -192,38 +197,57 @@ export function stop(chatId) {
 export async function send(chatId, text, onEvent, extra) {
   const opts = typeof extra === 'string' ? { label: extra, action: true } : (extra || {})
   const label = opts.label
-  if (controllers.has(chatId)) return
-  const controller = new AbortController()
+  const initial = getState()
+  const previous = initial.chats[chatId]
+  if (!previous || initial.restoring || controllers.has(chatId)) return
+  const ai = activeAI(initial.settings)
+  let recipient = ''
+  try { recipient = destination(ai) } catch {}
+  const ids = opts.taskIds ?? taskIds(previous)
+  const retry = !text && previous.messages.findLast(m => m.role === 'user')
+  if (retry && (retry.recipient !== recipient || retry.attachments?.length)) {
+    updateChat(chatId, c => ({ ...c, messages: [...c.messages.filter(m => m.role !== 'error'),
+      { role: 'error', code: 'resend', content: t('error.resend'), at: Date.now() }] }))
+    return
+  }
+  const controller = startRequest()
+  const valid = () => !controller.signal.aborted && !!getState().chats[chatId] && !getState().restoring
   controllers.set(chatId, controller)
   const push = message => updateChat(chatId, c => ({ ...c, messages: [...c.messages, message] }))
   if (text) {
     updateChat(chatId, c => ({
       ...c,
+      taskIds: ids,
       title: c.title || (label || opts.attachments?.[0]?.name || text).replace(/\s+/g, ' ').slice(0, 40),
-      messages: [...c.messages.filter(m => m.role !== 'error'), { role: 'user', content: text, ...(label !== undefined ? { label } : {}), action: opts.action === true, ...(opts.attachments?.length ? { attachments: opts.attachments } : {}), at: Date.now() }],
+      messages: [...c.messages.filter(m => m.role !== 'error'), { role: 'user', content: text, recipient, task: ids.join(','), ...(label !== undefined ? { label } : {}), action: opts.action === true, ...(opts.attachments?.length ? { attachments: opts.attachments } : {}), at: Date.now() }],
     }))
   } else {
     updateChat(chatId, c => ({ ...c, messages: c.messages.filter(m => m.role !== 'error') }))
   }
   // Lighting rules for this turn: only the learner's own words can light a node,
   // and each node rises at most one level per reply (see executeTool).
-  const lastUser = [...getState().chats[chatId].messages].reverse().find(m => m.role === 'user')
+  const history = getState().chats[chatId].messages
+  const userIndex = history.findLastIndex(m => m.role === 'user')
+  const lastUser = history[userIndex]
   // Messages saved before the `action` flag existed carried a label only when they came from a button.
   const turn = { learnerAnswered: Boolean(lastUser && !(lastUser.action ?? Boolean(lastUser.label))), raised: new Set() }
   try {
     for (let round = 0; ; round++) {
+      if (!valid()) return
       if (round >= MAX_ROUNDS) throw new AiError(t('error.loop'), 'loop')
       setLive(chatId, { content: '', status: 'thinking' })
       const chat = getState().chats[chatId]
       const reply = await complete({
-        settings: activeAI(getState().settings),
-        messages: [{ role: 'system', content: systemPrompt(getState().knowledge) }, ...apiMessages(chat.messages)],
+        settings: ai,
+        messages: [{ role: 'system', content: systemPrompt(taskKnowledge(getState().knowledge, taskIds(chat))) },
+          ...apiMessages(taskHistory(chat, recipient))],
         tools: TOOLS,
         signal: controller.signal,
-        onText: content => setLive(chatId, { content, status: 'writing' }),
+        onText: content => valid() && setLive(chatId, { content, status: 'writing' }),
       })
+      if (!valid()) return
       const calls = reply.toolCalls.map((c, i) => ({ id: c.id || `call_${Date.now()}_${i}`, type: 'function', function: { name: c.name, arguments: c.arguments || '{}' } }))
-      push({ role: 'assistant', content: reply.content, ...(calls.length ? { tool_calls: calls } : {}), ...(reply.reasoning ? { reasoning: reply.reasoning } : {}), model: activeAI(getState().settings).model, at: Date.now() })
+      push({ role: 'assistant', content: reply.content, ...(calls.length ? { tool_calls: calls } : {}), ...(reply.reasoning ? { reasoning: reply.reasoning } : {}), model: ai.model, at: Date.now() })
       if (calls.length === 0) break
       setLive(chatId, { content: '', status: 'tools' })
       for (const call of calls) {
@@ -232,33 +256,36 @@ export async function send(chatId, text, onEvent, extra) {
         const current = getState()
         const result = args === null
           ? { text: 'Error: arguments are not valid JSON', knowledge: current.knowledge, goals: current.chats[chatId].goals, display: { type: 'error', message: 'invalid JSON' } }
-          : executeTool(call.function.name, args, { knowledge: current.knowledge, goals: current.chats[chatId].goals, now: Date.now(), turn })
+          : runTaskTool(call.function.name, args, { knowledge: current.knowledge, chat: current.chats[chatId], now: Date.now(), turn })
         if (result.knowledge !== current.knowledge) setKnowledge(result.knowledge)
         // A merged point may be a goal in other conversations too.
         if (result.display?.type === 'merge') replaceGoalEverywhere(result.display.fromId, result.display.intoId, result.display.into)
         updateChat(chatId, c => ({
           ...c,
-          goals: result.goals,
-          messages: [...c.messages, { role: 'tool', tool_call_id: call.id, content: result.text, display: result.display, at: Date.now() }],
+          goals: result.goals, taskIds: result.taskIds ?? taskIds(c),
+          messages: [...c.messages.map((m, i) => i === userIndex && result.taskIds
+            ? { ...m, task: result.taskIds.join(',') } : m), { role: 'tool', tool_call_id: call.id, content: result.text, display: result.display, at: Date.now() }],
         }))
         onEvent?.(result.display)
       }
     }
   } catch (error) {
-    if (error?.name !== 'AbortError') {
+    if (valid() && error?.name !== 'AbortError') {
       push({ role: 'error', content: error.message || String(error), code: error.code || 'unknown', at: Date.now() })
     }
   } finally {
     // A reply cut off mid-stream keeps what was written so far.
     const live = getState().live[chatId]
-    if (controller.signal.aborted && live?.content) push({ role: 'assistant', content: live.content, at: Date.now() })
+    if (!getState().restoring && controller.signal.aborted && live?.content) push({ role: 'assistant', content: live.content, at: Date.now() })
+    finishRequest(controller)
     controllers.delete(chatId)
     setLive(chatId, null)
   }
 }
 
 /** Check a service ({ apiKey, baseUrl, model }) with a tiny request. Resolves on success, throws AiError. */
-export async function testConnection(settings) {
-  const reply = await complete({ settings, messages: [{ role: 'user', content: 'ping' }], onText: null })
+export async function testConnection(settings, signal) {
+  const reply = await complete({ settings, signal, messages: [{ role: 'user', content: 'Reply OK.' }], onText: null })
+  if (!reply.content.trim()) throw new AiError(t('error.request'), 'http')
   return reply.content
 }

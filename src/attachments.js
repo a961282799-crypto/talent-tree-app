@@ -70,12 +70,14 @@ async function readPdf(file) {
   const doc = await task.promise
   const pages = doc.numPages
   let text = ''
+  const texts = []
   let readPages = 0
   for (let i = 1; i <= pages && text.length < PDF_CHAR_LIMIT; i++) {
     const page = await doc.getPage(i)
     const content = await page.getTextContent()
     // Some PDFs use look-alike radicals and compatibility ideographs (⽇ for 日): map those, and only those, to normal characters.
     const pageText = content.items.map(item => (item.str ?? '') + (item.hasEOL ? '\n' : '')).join('').replace(/[\u2E80-\u2FDF\uF900-\uFAFF]/g, c => c.normalize('NFKC')).replace(/[ \t]+\n/g, '\n').trim()
+    texts.push(pageText.slice(0, Math.max(0, PDF_CHAR_LIMIT - text.length)))
     text += `${text ? '\n\n' : ''}— ${fill(t('attach.page'), { n: i })} —\n${pageText}`
     readPages = i
   }
@@ -102,7 +104,7 @@ async function readPdf(file) {
     }
   }
   await task.destroy()
-  return { pages, readPages, text: scanned ? '' : text.slice(0, PDF_CHAR_LIMIT), scanned, scans, thumb, ratio: v.height / v.width }
+  return { pages, readPages, texts: scanned ? [] : texts, text: scanned ? '' : text.slice(0, PDF_CHAR_LIMIT), scanned, scans, thumb, ratio: v.height / v.width }
 }
 
 /**
@@ -158,7 +160,7 @@ export async function prepareMessage({ text, attachments, ai, signal }) {
   const pictures = []
   attachments.forEach((a, i) => {
     if (a.kind === 'image') pictures.push({ owner: a.id, url: a.image, label: a.name })
-    if (a.kind === 'pdf' && a.scanned) a.scans.forEach((url, p) => pictures.push({ owner: a.id, url, label: `${a.name} ${fill(t('attach.page'), { n: p + 1 })}` }))
+    if (a.kind === 'pdf' && a.scanned) a.scans.forEach((url, p) => pictures.push({ owner: a.id, url, label: `${a.name} ${fill(t('attach.page'), { n: a.selectedPages?.[p] ?? p + 1 })}` }))
   })
   const transcript = pictures.length ? await transcribe(ai, pictures, signal) : ''
   const blocks = []
@@ -169,11 +171,11 @@ export async function prepareMessage({ text, attachments, ai, signal }) {
       blocks.push(`【${fill(t('attach.block.image'), { n: pictureNo, name: a.name })}】`)
     } else if (a.scanned) {
       const count = a.scans.length
-      blocks.push(`【${fill(t('attach.block.scanned'), { name: a.name, pages: a.pages, n: count, from: pictureNo + 1, to: pictureNo + count })}】`)
+      blocks.push(`【${fill(t(a.selectedPages ? 'attach.block.selectedScan' : 'attach.block.scanned'), { name: a.name, pages: a.pages, selected: a.selectedPages?.join(', '), n: count, from: pictureNo + 1, to: pictureNo + count })}】`)
       pictureNo += count
     } else {
       const partial = a.readPages < a.pages || a.text.length >= PDF_CHAR_LIMIT
-      blocks.push(`【${fill(t(partial ? 'attach.block.pdfPartial' : 'attach.block.pdf'), { name: a.name, pages: a.pages, read: a.readPages })}】\n${a.text}`)
+      blocks.push(`【${fill(t(a.selectedPages ? 'attach.block.selectedPdf' : partial ? 'attach.block.pdfPartial' : 'attach.block.pdf'), { name: a.name, pages: a.pages, read: a.readPages, selected: a.selectedPages?.join(', ') })}】\n${a.text}`)
     }
   }
   if (transcript) blocks.push(`【${t('attach.block.transcript')}】\n${transcript}`)
@@ -181,4 +183,19 @@ export async function prepareMessage({ text, attachments, ai, signal }) {
   const content = `${words}\n\n${blocks.join('\n\n')}`
   const meta = attachments.map(a => ({ kind: a.kind, name: a.name, thumb: a.thumb, ...(a.kind === 'pdf' ? { pages: a.pages } : {}) }))
   return { content, meta }
+}
+
+/** Only selected pages enter the network payload. Device filenames are not sent. */
+export function selectedAttachments(files, picked) {
+  return files.flatMap((a, i) => {
+    const name = (a.kind === 'image' ? 'Image ' : 'PDF ') + (i + 1)
+    if (a.kind === 'image') return picked[a.id]?.includes(1) ? [{ ...a, name }] : []
+    const source = a.scanned ? a.scans : a.texts
+    const selectedPages = source.map((_, j) => j + 1).filter(p => picked[a.id]?.includes(p))
+    if (!selectedPages.length) return []
+    const scans = a.scanned ? selectedPages.map(p => source[p - 1]) : []
+    const text = a.scanned ? '' : selectedPages.map(p => '— ' + fill(t('attach.page'), { n: p }) + ' —\n' + source[p - 1]).join('\n\n').slice(0, PDF_CHAR_LIMIT)
+    return [{ ...a, name, selectedPages, readPages: selectedPages.length, scans, text, texts: undefined,
+      thumb: selectedPages.includes(1) ? a.thumb : null }]
+  })
 }

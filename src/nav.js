@@ -3,7 +3,7 @@
  * App.jsx provides the stack; screens call useNav().
  */
 import { createContext, useContext } from 'react'
-import { buildLibrary } from './graph.js'
+import { buildLibrary, closure } from './graph.js'
 import { send } from './ai.js'
 import { buzz } from './native.js'
 import { chatForGoal, createChat, getState } from './storage.js'
@@ -53,7 +53,7 @@ export function makeNav(setStack, setTab, toast) {
       const goals = libraryOf(getState().knowledge).filter(e => e.nodes.some(n => ids.has(n.id))).map(e => e.goal)
       const chat = createChat({ goals, title: t('review.chatTitle') })
       nav.openChat(chat.id)
-      send(chat.id, reviewPrompt(t, due), onToolEvent, fill(t('label.reviewBatch'), { n: due.length }))
+      send(chat.id, reviewPrompt(t, due), onToolEvent, { label: fill(t('label.reviewBatch'), { n: due.length }), action: true, taskIds: [...ids] })
     },
 
     /** A new, empty conversation. */
@@ -67,14 +67,19 @@ export function makeNav(setStack, setTab, toast) {
      * the one the tree was opened from, else the latest one for this goal,
      * else a new one that first opens the goal's tree (and then sends `newText` when given).
      */
-    learn({ goals, chatId, text, newText, label }) {
+    learn({ goals, chatId, text, newText, label, nodeId, reviewIds }) {
+      const active = chatId && getState().chats[chatId]
+      const selected = nodeId && goals.find(g => closure(getState().knowledge, [g.id]).has(nodeId))
+      const ids = reviewIds ?? (selected ? [selected.id] : goals.length === 1 ? [goals[0].id]
+        : active?.taskIds ?? goals.slice(-1).map(g => g.id))
+      const action = { action: true, label, taskIds: ids }
       if (chatId && getState().chats[chatId]) {
         // Opened from a chat: go back to it.
         setStack(s => {
           const i = s.findLastIndex(x => x.type === 'chat' && x.chatId === chatId)
           return i >= 0 ? s.slice(0, i + 1) : [...s, { type: 'chat', chatId, key: Date.now() }]
         })
-        send(chatId, text, onToolEvent, label)
+        send(chatId, text, onToolEvent, action)
         return
       }
       const goal = goals[0]
@@ -85,7 +90,7 @@ export function makeNav(setStack, setTab, toast) {
         message = `${fill(t('prompt.resume'), { goal: goal.name, goalId: goal.id })}${newText ?? text}`
       }
       nav.openChat(chat.id)
-      send(chat.id, message, onToolEvent, label)
+      send(chat.id, message, onToolEvent, action)
     },
   }
   return nav

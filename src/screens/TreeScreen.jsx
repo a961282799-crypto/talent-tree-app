@@ -53,7 +53,7 @@ export function TreeScreen({ goals: initialGoals, chatId }) {
   const hidden = new Set(knowledge.hidden ?? [])
   const alsoInOf = id => goalsContaining(knowledge, id).filter(g => !goalIds.has(g.id) && !hidden.has(g.id))
   const onMerged = (fromId, intoId) => setGoals(list => list.map(g => (g.id === fromId ? { ...g, id: intoId } : g)))
-  const act = (text, label) => nav.learn({ goals: snapshot.goals, chatId, text, label })
+  const act = (text, label, node, reviewIds) => nav.learn({ goals: snapshot.goals, chatId, text, label, nodeId: node?.id, reviewIds })
   const continueLearning = () => nav.learn({ goals: snapshot.goals, chatId, text: t('prompt.next'), newText: t('prompt.continue'), label: t('label.next') })
   const openChat = () => {
     if (chatId) return nav.back()
@@ -96,7 +96,7 @@ export function TreeScreen({ goals: initialGoals, chatId }) {
           ? <Empty t={t} />
           : (
             <>
-              <ProgressRow nodes={nodes} onReview={due => act(reviewPrompt(t, due), fill(t('label.reviewBatch'), { n: due.length }))} />
+              <ProgressRow nodes={nodes} onReview={due => act(reviewPrompt(t, due), fill(t('label.reviewBatch'), { n: due.length }), null, due.map(n => n.id))} />
               <Stage
                 t={t} title={title} nodes={nodes} goalIds={goalIds} act={act} fitKey={`${goalKey}:${nodes.length}`}
                 alsoInOf={alsoInOf} onOpenGoal={g => nav.openTree([g])} onMerge={setMerging} camera={stageCamera}

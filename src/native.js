@@ -61,3 +61,15 @@ export async function saveFile(blob, name, mime) {
 export function confirmAction(message) {
   return Promise.resolve(window.confirm(message))
 }
+
+/** Share-sheet exports may leave a private temporary copy in the cache. */
+export async function clearSharedFiles() {
+  if (!isNative) return
+  const directory = Directory.Cache
+  const { files } = await Filesystem.readdir({ path: '', directory })
+  for (const entry of files) {
+    if (entry.type === 'file' && /^(talent-tree-|天赋树-).+\.(json|png)$/i.test(entry.name)) {
+      await Filesystem.deleteFile({ path: entry.name, directory })
+    }
+  }
+}

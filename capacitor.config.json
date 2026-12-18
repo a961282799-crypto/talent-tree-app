@@ -2,6 +2,7 @@
   "appId": "com.tao.talenttree",
   "appName": "学习天赋树",
   "webDir": "dist",
+  "loggingBehavior": "none",
   "android": { "allowMixedContent": false },
   "ios": { "contentInset": "never" },
   "plugins": {

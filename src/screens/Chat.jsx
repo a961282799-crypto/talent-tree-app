@@ -1,7 +1,9 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { buildSnapshot } from '../graph.js'
 import { getState, useApp } from '../storage.js'
-import { activeAI } from '../providers.js'
+import { activeAI, destination } from '../providers.js'
+import { startRequest, finishRequest } from '../requests.js'
+import { AttachmentConsent } from './AttachmentConsent.jsx'
 import { MAX_IMAGES, MAX_PDFS, prepareMessage, readAttachment } from '../attachments.js'
 import { onToolEvent, useNav } from '../nav.js'
 import { send, stop } from '../ai.js'
@@ -108,6 +110,9 @@ function Composer({ running, onSend, onStop }) {
   const [text, setText] = useState('')
   const [files, setFiles] = useState([])
   const [busy, setBusy] = useState('')
+  const [approval, setApproval] = useState(null)
+  const request = useRef(null)
+  useEffect(() => () => request.current?.abort(), [])
   const ref = useRef(null)
   const picker = useRef(null)
   useLayoutEffect(() => {
@@ -142,26 +147,47 @@ function Composer({ running, onSend, onStop }) {
   const submit = async event => {
     event?.preventDefault()
     const value = text.trim()
-    if ((!value && files.length === 0) || running || busy) return
+    if ((!value && files.length === 0) || running || busy || approval) return
     if (files.length === 0) {
       onSend(value)
       setText('')
       return
     }
-    setBusy(files.some(f => f.kind === 'image' || f.scanned) ? t('attach.looking') : t('attach.preparing'))
+    const ai = activeAI(getState().settings)
+    if (!ai.apiKey) return nav.toast(t('error.noKey'))
+    try { destination(ai) } catch { return nav.toast(t('error.badUrl')) }
+    setApproval({ value, ai })
+  }
+  const sendSelection = async selected => {
+    const { value, ai } = approval
+    setApproval(null)
+    const sameTarget = () => {
+      const current = activeAI(getState().settings)
+      return !getState().restoring && current.apiKey === ai.apiKey && current.provider === ai.provider
+        && current.baseUrl === ai.baseUrl && current.model === ai.model && current.visionModel === ai.visionModel
+    }
+    if (!sameTarget()) return nav.toast(t('error.resend'))
+    const controller = startRequest()
+    request.current = controller
+    setBusy(selected.some(f => f.kind === 'image' || f.scanned) ? t('attach.looking') : t('attach.preparing'))
     try {
-      const { content, meta } = await prepareMessage({ text: value, attachments: files, ai: activeAI(getState().settings) })
+      const { content, meta } = await prepareMessage({ text: value, attachments: selected, ai, signal: controller.signal })
+      if (controller.signal.aborted || !sameTarget()) return
       onSend(content, { label: value, action: false, attachments: meta })
       setText('')
       setFiles([])
     } catch (error) {
-      nav.toast(error.message)
+      if (!controller.signal.aborted) nav.toast(error.message)
     } finally {
+      finishRequest(controller)
+      request.current = null
       setBusy('')
     }
   }
   const canSend = (text.trim() || files.length > 0) && !busy
   return (
+    <>
+    {approval && <AttachmentConsent files={files} ai={approval.ai} onCancel={() => setApproval(null)} onConfirm={sendSelection} />}
     <form className="composer-wrap" onSubmit={submit}>
       {files.length > 0 && <AttachmentStrip items={files} onRemove={id => setFiles(list => list.filter(f => f.id !== id))} />}
       {busy && <div className="composer-busy"><span className="typing"><i /><i /><i /></span>{busy}</div>}
@@ -170,6 +196,7 @@ function Composer({ running, onSend, onStop }) {
         <input ref={picker} type="file" accept="image/*,application/pdf,.pdf" multiple hidden onChange={add} />
         <textarea
           ref={ref}
+          disabled={!!busy || !!approval}
           rows={1}
           value={text}
           placeholder={t('chat.placeholder')}
@@ -181,6 +208,7 @@ function Composer({ running, onSend, onStop }) {
           : <button type="submit" className="send" aria-label={t('chat.send')} disabled={!canSend}><SendIcon size={20} /></button>}
       </div>
     </form>
+    </>
   )
 }
 
@@ -262,7 +290,7 @@ export function Chat({ chatId }) {
                 <div>
                   <p>{fill(t('chat.error'), { message: m.content })}</p>
                   <div className="row">
-                    {m.code === 'no-key'
+                    {m.code === 'resend' ? null : m.code === 'no-key'
                       ? <button type="button" className="btn btn-small btn-primary" onClick={nav.openSettings}>{t('chat.openSettings')}</button>
                       : <button type="button" className="btn btn-small" onClick={() => doSend(null)}>{t('chat.retry')}</button>}
                   </div>

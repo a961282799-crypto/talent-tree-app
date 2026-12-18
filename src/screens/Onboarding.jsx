@@ -1,7 +1,9 @@
 import { useState } from 'react'
 import { updateProvider, updateSettings, useApp } from '../storage.js'
-import { PROVIDERS, providerById, providerName } from '../providers.js'
-import { fill, lang, t } from '../i18n.js'
+import { PROVIDERS, activeAI, providerById, providerName } from '../providers.js'
+import { lang, t } from '../i18n.js'
+import { ConnectionTest, ProviderGuide } from './ProviderGuide.jsx'
+import { PrivacyNotice } from './PrivacyNotice.jsx'
 import { TreeIcon } from '../tree.js'
 
 /** Page 1: a little tree (basics on top, goal at the bottom, as in the app) lighting up point by point. */
@@ -74,11 +76,13 @@ export function Onboarding() {
               {PROVIDERS.filter(p => p.id !== 'custom').map(p => <option key={p.id} value={p.id}>{providerName(p, lang)}</option>)}
             </select>
           </label>
+          <ProviderGuide key={preset.id} preset={preset} />
           <label className="field">
             <span>{t('settings.apiKey')}</span>
             <input type="password" autoComplete="off" autoCapitalize="off" spellCheck={false} placeholder={t('settings.apiKey.placeholder')} value={key} onChange={e => updateProvider(preset.id, { apiKey: e.target.value.trim() })} />
           </label>
-          {preset.keyUrl && <a className="link small" href={preset.keyUrl} target="_blank" rel="noreferrer">{fill(t('settings.getKey'), { name: providerName(preset, lang) })} ›</a>}
+          <ConnectionTest active={activeAI(settings)} />
+          <PrivacyNotice />
           <p className="muted small">{t('onb.3.note')}</p>
         </div>
       )}

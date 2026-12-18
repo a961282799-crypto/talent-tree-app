@@ -1,18 +1,23 @@
 /**
  * App state kept on the phone: the knowledge map, conversations and settings.
  *
- * Everything lives in memory for synchronous reads and is written through to
- * Capacitor Preferences (native) or localStorage (browser). Components read it
- * with useApp(selector); writers call the update helpers below.
+ * Secrets are kept separately from preferences. In browsers they never leave memory
+ * except for the authorized AI requests. Backups and restores omit settings.
  */
 import { useSyncExternalStore } from 'react'
 import { Capacitor } from '@capacitor/core'
 import { Preferences } from '@capacitor/preferences'
 import { emptyStore, mergeNodes } from './graph.js'
-import { DEFAULT_PROVIDER } from './providers.js'
+import { DEFAULT_PROVIDER, PROVIDERS, providerById } from './providers.js'
+import { publicSettings, loadKeys, saveKeys, eraseKeys } from './vault.js'
+import { makeBackup, prepareImport } from './backup.js'
+import { cancelRequests } from './requests.js'
+import { clearSharedFiles } from './native.js'
 import { setLanguage } from './i18n.js'
 
 const K_KNOWLEDGE = 'tt.knowledge.v1'
+const K_BACKUP = 'tt.rollback.v2'
+const K_PENDING = 'tt.import.pending'
 const K_SETTINGS = 'tt.settings.v1'
 const K_CHAT_INDEX = 'tt.chats.v1'
 const K_CHAT = id => `tt.chat.${id}`
@@ -31,10 +36,12 @@ export function migrateSettings(saved) {
   if (!saved || typeof saved !== 'object') return { ...DEFAULT_SETTINGS }
   const { apiKey, baseUrl, model, ...rest } = saved
   const out = { ...DEFAULT_SETTINGS, ...rest, providers: { ...(rest.providers ?? {}) } }
-  if (apiKey || model || (baseUrl && baseUrl !== 'https://api.deepseek.com')) {
+  if (rest.provider !== 'openai' && (apiKey || model || (baseUrl && baseUrl !== 'https://api.deepseek.com'))) {
     const legacyModel = model === 'deepseek-chat' || model === 'deepseek-reasoner' ? '' : model
     out.providers.deepseek = { apiKey: apiKey ?? '', model: legacyModel ?? '', baseUrl: baseUrl === 'https://api.deepseek.com' ? '' : baseUrl ?? '', ...out.providers.deepseek }
   }
+  if (!PROVIDERS.some(p => p.id === out.provider)) out.provider = DEFAULT_PROVIDER
+  delete out.providers.openai
   return out
 }
 
@@ -47,12 +54,12 @@ async function getRaw(key) {
 
 async function setRaw(key, value) {
   if (native) return Preferences.set({ key, value })
-  try { localStorage.setItem(key, value) } catch {}
+  localStorage.setItem(key, value)
 }
 
 async function removeRaw(key) {
   if (native) return Preferences.remove({ key })
-  try { localStorage.removeItem(key) } catch {}
+  localStorage.removeItem(key)
 }
 
 const parse = (raw, fallback) => {
@@ -66,6 +73,10 @@ const parse = (raw, fallback) => {
 
 let state = {
   ready: false,
+  vaultError: false,
+  storageError: false,
+  hasBackup: false,
+  restoring: false,
   knowledge: emptyStore(),
   settings: DEFAULT_SETTINGS,
   /** id -> conversation */
@@ -97,6 +108,7 @@ export function useApp(selector) {
 // Writes are queued per key so the newest value always lands last.
 const pending = new Map()
 let flushing = Promise.resolve()
+let vaultRevision = 0
 function persist(key, value) {
   pending.set(key, value)
   flushing = flushing.then(async () => {
@@ -105,13 +117,36 @@ function persist(key, value) {
     pending.delete(key)
     if (v === undefined) await removeRaw(key)
     else await setRaw(key, JSON.stringify(v))
-  }).catch(() => {})
+  }).catch(() => set({ storageError: true }))
 }
 
 /** Load everything from storage. Call once before rendering. */
 export async function loadState() {
+  const saved = parse(await getRaw(K_SETTINGS), null)
+  const migrated = migrateSettings(saved)
+  let settings
+  try {
+    settings = await loadKeys(migrated)
+  } catch {
+    // A locked or unavailable vault must never cause plaintext storage.
+    settings = await loadKeys(migrated, null)
+    set({ vaultError: true })
+  }
+  if (saved) {
+    try { await setRaw(K_SETTINGS, JSON.stringify(publicSettings(settings))) }
+    catch {
+      set({ storageError: true })
+      try { await removeRaw(K_SETTINGS) } catch {}
+    }
+  }
+  const hasBackup = !!(await getRaw(K_BACKUP))
+  if (hasBackup && await getRaw(K_PENDING)) {
+    try {
+      await writeLearning(JSON.parse(await getRaw(K_BACKUP)))
+      await removeRaw(K_PENDING)
+    } catch { set({ storageError: true }) }
+  }
   const knowledge = parse(await getRaw(K_KNOWLEDGE), null)
-  const settings = migrateSettings(parse(await getRaw(K_SETTINGS), null))
   setLanguage(settings.language)
   const index = parse(await getRaw(K_CHAT_INDEX), [])
   const chats = {}
@@ -120,7 +155,7 @@ export async function loadState() {
     if (chat && chat.id === id) chats[id] = chat
   }
   set({
-    ready: true,
+    ready: true, hasBackup,
     knowledge: knowledge && typeof knowledge.nodes === 'object' ? knowledge : emptyStore(),
     settings,
     chats,
@@ -147,15 +182,29 @@ export function forgetGoal(goalId) {
 
 /** Change the key, model or address of one AI service. */
 export function updateProvider(id, patch) {
-  const providers = { ...state.settings.providers, [id]: { ...state.settings.providers?.[id], ...patch } }
-  updateSettings({ providers })
+  if (!PROVIDERS.some(p => p.id === id)) return
+  const old = state.settings.providers[id] ?? {}
+  const preset = providerById(id)
+  const changedUrl = 'baseUrl' in patch && (patch.baseUrl || preset.baseUrl) !== (old.baseUrl || preset.baseUrl)
+  const own = { ...old, ...patch }
+  if (changedUrl && old.apiKey) own.apiKey = ''
+  updateSettings({ providers: { ...state.settings.providers, [id]: own } })
+  if ('apiKey' in patch || (changedUrl && old.apiKey)) {
+    const revision = ++vaultRevision
+    flushing = flushing.then(async () => {
+      // Coalesce keystrokes. A subsequent clear is queued after pending native writes.
+      if (revision !== vaultRevision) return
+      await saveKeys(state.settings)
+      set({ vaultError: false })
+    }).catch(() => set({ vaultError: true }))
+  }
 }
 
 export function updateSettings(patch) {
   const settings = { ...state.settings, ...patch }
   if (patch.language !== undefined) setLanguage(settings.language)
   set({ settings })
-  persist(K_SETTINGS, settings)
+  persist(K_SETTINGS, publicSettings(settings))
 }
 
 // ---- conversations ---------------------------------------------------------
@@ -188,9 +237,10 @@ export function updateChat(id, change) {
 /** After a merge: every conversation that showed `fromId` as a goal shows `intoId` instead. */
 export function replaceGoalEverywhere(fromId, intoId, intoName) {
   for (const chat of Object.values(state.chats)) {
-    if (!chat.goals.some(g => g.id === fromId)) continue
+    if (!chat.goals.some(g => g.id === fromId) && !chat.taskIds?.includes(fromId)) continue
     updateChat(chat.id, c => ({
       ...c,
+      ...(c.taskIds ? { taskIds: [...new Set(c.taskIds.map(id => id === fromId ? intoId : id))] } : {}),
       goals: c.goals.map(g => (g.id === fromId ? { id: intoId, name: intoName } : g)).filter((g, i, all) => all.findIndex(x => x.id === g.id) === i),
     }))
   }
@@ -228,24 +278,88 @@ export function setLive(id, value) {
 
 // ---- whole-app data --------------------------------------------------------
 
-export function exportData() {
-  return { app: 'talent-tree', version: 1, exportedAt: new Date().toISOString(), knowledge: state.knowledge }
+export function exportData(includeChats = true) {
+  return makeBackup(state, includeChats)
 }
 
-/** Replace the knowledge map with an exported one. Returns the node count. */
-export function importData(data) {
-  const knowledge = data && data.knowledge ? data.knowledge : data
-  if (!knowledge || typeof knowledge.nodes !== 'object' || Array.isArray(knowledge.nodes)) throw new Error('invalid data')
-  for (const node of Object.values(knowledge.nodes)) {
-    if (!node || typeof node.id !== 'string' || !Array.isArray(node.prerequisites)) throw new Error('invalid node')
+async function keys() {
+  return native ? (await Preferences.keys()).keys : Object.keys(localStorage)
+}
+
+async function writeLearning({ knowledge, chats }) {
+  // Delete obsolete chat records first so a rollback can also recover after quota exhaustion.
+  for (const key of await keys()) {
+    if (key.startsWith('tt.chat.') && !Object.hasOwn(chats, key.slice(8))) await removeRaw(key)
   }
-  setKnowledge({ version: 1, ...knowledge })
-  return Object.keys(knowledge.nodes).length
+  await setRaw(K_KNOWLEDGE, JSON.stringify(knowledge))
+  for (const chat of Object.values(chats)) await setRaw(K_CHAT(chat.id), JSON.stringify(chat))
+  await setRaw(K_CHAT_INDEX, JSON.stringify(Object.keys(chats)))
 }
 
-export function clearAll() {
-  for (const id of Object.keys(state.chats)) persist(K_CHAT(id), undefined)
-  set({ knowledge: emptyStore(), chats: {}, live: {} })
-  persist(K_KNOWLEDGE, undefined)
-  persist(K_CHAT_INDEX, [])
+async function exclusive(job) {
+  if (state.restoring) throw new Error('busy')
+  set({ restoring: true })
+  cancelRequests()
+  try {
+    await flushing
+    return await job()
+  } finally { set({ restoring: false }) }
+}
+
+export async function importData(input, mode = 'merge') {
+  return exclusive(async () => {
+    const before = { knowledge: state.knowledge, chats: state.chats }
+    const { knowledge, chats, summary } = prepareImport(before, input, mode)
+    // A durable snapshot must exist before the first destructive write.
+    await setRaw(K_BACKUP, JSON.stringify(before))
+    set({ hasBackup: true })
+    await setRaw(K_PENDING, '1')
+    try {
+      await writeLearning({ knowledge, chats })
+      await removeRaw(K_PENDING)
+    } catch (error) {
+      await writeLearning(before)
+      await removeRaw(K_PENDING)
+      throw error
+    }
+    set({ knowledge, chats, live: {} })
+    return summary
+  })
+}
+
+export async function undoImport() {
+  return exclusive(async () => {
+    const previous = JSON.parse(await getRaw(K_BACKUP))
+    if (!previous) throw new Error('missing snapshot')
+    await setRaw(K_PENDING, '1')
+    await writeLearning(previous)
+    await removeRaw(K_PENDING)
+    await removeRaw(K_BACKUP)
+    set({ ...previous, live: {}, hasBackup: false })
+  })
+}
+
+export async function clearAll(keepSettings = false) {
+  return exclusive(async () => {
+    const failures = []
+    const attempt = async fn => { try { await fn() } catch { failures.push(true) } }
+    // Never erase unrelated storage owned by other applications on the same origin.
+    if (!keepSettings) {
+      await attempt(eraseKeys)
+      await attempt(() => removeRaw(K_SETTINGS))
+    }
+    await attempt(async () => {
+      for (const key of await keys()) {
+        if (key.startsWith('tt.') && key !== K_SETTINGS) await attempt(() => removeRaw(key))
+      }
+    })
+    await attempt(clearSharedFiles)
+    if (!keepSettings) setLanguage(DEFAULT_SETTINGS.language)
+    set({
+      knowledge: emptyStore(), chats: {}, live: {}, hasBackup: false,
+      ...(keepSettings ? {} : { settings: { ...DEFAULT_SETTINGS, providers: {} }, vaultError: false }),
+      storageError: !!failures.length,
+    })
+    if (failures.length) throw new Error('incomplete erase')
+  })
 }

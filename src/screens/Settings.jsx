@@ -1,10 +1,11 @@
-import { useRef, useState } from 'react'
-import { clearAll, exportData, importData, updateProvider, updateSettings, useApp } from '../storage.js'
-import { testConnection } from '../ai.js'
-import { useNav } from '../nav.js'
+import { useState } from 'react'
+import { updateProvider, updateSettings, useApp } from '../storage.js'
+import { ConnectionTest, ProviderGuide } from './ProviderGuide.jsx'
+import { DataControls } from './DataControls.jsx'
+import { PrivacyNotice } from './PrivacyNotice.jsx'
 import { PROVIDERS, activeAI, providerById, providerName } from '../providers.js'
 import { fill, lang, t } from '../i18n.js'
-import { confirmAction, saveFile } from '../native.js'
+import { confirmAction } from '../native.js'
 
 const VERSION = typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '1.0.0'
 const LANGUAGES = [
@@ -14,12 +15,8 @@ const LANGUAGES = [
 ]
 
 export function Settings({ updates }) {
-  const nav = useNav()
   const settings = useApp(s => s.settings)
   const [show, setShow] = useState(false)
-  const [test, setTest] = useState({ status: 'idle', message: '' })
-  const file = useRef(null)
-
   const preset = providerById(settings.provider)
   const active = activeAI(settings)
   const own = settings.providers?.[preset.id] ?? {}
@@ -27,41 +24,10 @@ export function Settings({ updates }) {
   // The free-text model field shows for a model outside the suggestions, or when asked for.
   const [other, setOther] = useState(false)
   const otherOpen = preset.models.length === 0 || other || Boolean(own.model && !preset.models.includes(own.model))
-  const reset = () => setTest({ status: 'idle', message: '' })
-  const setOwn = patch => { updateProvider(preset.id, patch); reset() }
-
-  const runTest = async () => {
-    setTest({ status: 'loading', message: '' })
-    try {
-      await testConnection(active)
-      setTest({ status: 'ok', message: t('settings.testOk') })
-    } catch (error) {
-      setTest({ status: 'error', message: error.message })
-    }
-  }
-
-  const doExport = async () => {
-    const blob = new Blob([JSON.stringify(exportData(), null, 1)], { type: 'application/json' })
-    const day = new Date().toISOString().slice(0, 10)
-    try { await saveFile(blob, `talent-tree-${day}.json`, 'application/json') } catch { nav.toast(t('toast.exportFailed')) }
-  }
-
-  const doImport = async event => {
-    const f = event.target.files?.[0]
-    event.target.value = ''
-    if (!f) return
-    try {
-      const n = importData(JSON.parse(await f.text()))
-      nav.toast(fill(t('settings.imported'), { n }))
-    } catch {
-      nav.toast(t('settings.importFailed'))
-    }
-  }
-
-  const doClear = async () => {
-    if (!(await confirmAction(t('settings.clearConfirm')))) return
-    clearAll()
-    nav.toast(t('settings.cleared'))
+  const setOwn = patch => updateProvider(preset.id, patch)
+  const changeUrl = async value => {
+    if (own.apiKey && value !== (own.baseUrl ?? '') && !await confirmAction(t('settings.rekey'))) return
+    setOwn({ baseUrl: value })
   }
 
   return (
@@ -89,11 +55,12 @@ export function Settings({ updates }) {
         <div className="group">
           <label className="field">
             <span>{t('settings.provider')}</span>
-            <select value={preset.id} onChange={e => { updateSettings({ provider: e.target.value }); setShow(false); setOther(false); reset() }}>
+            <select value={preset.id} onChange={e => { updateSettings({ provider: e.target.value }); setShow(false); setOther(false) }}>
               {PROVIDERS.map(p => <option key={p.id} value={p.id}>{providerName(p, lang)}</option>)}
             </select>
           </label>
 
+          <ProviderGuide key={preset.id} preset={preset} />
           <label className="field">
             <span>{t('settings.apiKey')}</span>
             <div className="field-row">
@@ -106,9 +73,6 @@ export function Settings({ updates }) {
               <button type="button" className="btn btn-small" onClick={() => setShow(v => !v)}>{show ? t('settings.hide') : t('settings.show')}</button>
             </div>
           </label>
-          {preset.keyUrl && (
-            <a className="link small" href={preset.keyUrl} target="_blank" rel="noreferrer">{fill(t('settings.getKey'), { name: providerName(preset, lang) })} ›</a>
-          )}
 
           <div className="field">
             <span>{t('settings.model')}</span>
@@ -151,18 +115,12 @@ export function Settings({ updates }) {
               type="url" autoComplete="off" autoCapitalize="off" spellCheck={false}
               placeholder={preset.baseUrl || 'https://example.com/v1'}
               value={own.baseUrl ?? ''}
-              onChange={e => setOwn({ baseUrl: e.target.value.trim() })}
+              onChange={e => changeUrl(e.target.value.trim())}
             />
             {!custom && <small className="hint">{t('settings.baseUrl.hint')}</small>}
           </label>
 
-          <div className="field-row">
-            <button type="button" className="btn btn-primary" disabled={!active.apiKey || !active.model || !active.baseUrl || test.status === 'loading'} onClick={runTest}>
-              {test.status === 'loading' ? t('settings.testing') : t('settings.test')}
-            </button>
-            {test.message && <span className={`test-result test-${test.status}`}>{test.message}</span>}
-          </div>
-          <p className="muted small">{t('settings.aiNote')}</p>
+          <ConnectionTest active={active} />
         </div>
 
         <h2 className="section-title">{t('settings.language')}</h2>
@@ -177,19 +135,13 @@ export function Settings({ updates }) {
           <p className="muted small">{t('settings.language.note')}</p>
         </div>
 
-        <h2 className="section-title">{t('settings.data')}</h2>
-        <div className="group">
-          <p className="muted small">{t('settings.dataNote')}</p>
-          <button type="button" className="row-btn" onClick={doExport}>{t('settings.export')}</button>
-          <button type="button" className="row-btn" onClick={() => file.current?.click()}>{t('settings.import')}</button>
-          <input ref={file} type="file" accept="application/json,.json" hidden onChange={doImport} />
-          <button type="button" className="row-btn danger" onClick={doClear}>{t('settings.clear')}</button>
-        </div>
+        <DataControls />
 
         <h2 className="section-title">{t('settings.about')}</h2>
         <div className="group">
           <p className="small">{t('app.name')}{!updates.enabled && ` · ${fill(t('settings.version'), { v: VERSION })}`}</p>
           <p className="muted small">{t('settings.privacy')}</p>
+          <PrivacyNotice />
         </div>
       </div>
     </div>
